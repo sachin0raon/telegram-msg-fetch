@@ -27,7 +27,7 @@ WORKDIR /app
 COPY --from=builder /install /usr/local
 
 # Copy application source
-COPY channel_fetcher.py .
+COPY message_fetcher.py .
 
 # ── Volumes ───────────────────────────────────────────────────────────────
 # /app/sessions → persist the Telethon .session file across restarts
@@ -38,9 +38,9 @@ VOLUME ["/app/sessions", "/app/output"]
 USER appuser
 
 # ── Environment defaults (override via docker run -e or --env-file) ───────
-ENV SESSION_NAME=/app/sessions/channel_fetcher
+ENV SESSION_NAME=/app/sessions/message_fetcher
 ENV OUTPUT_FILE=/app/output/messages.json
 
 # Telethon's interactive OTP prompt works via stdin when running with -it
 # For unattended runs, pre-generate the session file locally first (see README).
-ENTRYPOINT ["python", "-u", "channel_fetcher.py"]
+ENTRYPOINT ["python", "-u", "message_fetcher.py"]

@@ -1,10 +1,10 @@
 version: "3.9"
 
 services:
-  channel-fetcher:
+  message-fetcher:
     build: .
-    image: telegram-channel-fetcher:latest
-    container_name: channel_fetcher
+    image: telegram-message-fetcher:latest
+    container_name: message_fetcher
     restart: unless-stopped
 
     # Expose stdin/tty for the first-run OTP prompt
