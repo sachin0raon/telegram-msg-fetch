@@ -158,22 +158,30 @@ async def check_match_and_format(client: TelegramClient, msg: Message, entity, t
 # ---------------------------------------------------------------------------
 
 async def list_all_channels(client: TelegramClient):
-    """Lists all private broadcast channels with their MtProto-ready IDs."""
-    log.info("Fetching your subscribed channels...")
+    """Lists all private broadcast channels and groups with their MtProto-ready IDs."""
+    log.info("Fetching your subscribed channels and groups...")
     found = False
-    print("\n" + "="*80)
-    print(f"{'TITLE':<30} | {'ID':<20} | {'USERNAME'}")
-    print("-" * 80)
+    print("\n" + "="*95)
+    print(f"{'TITLE':<30} | {'TYPE':<12} | {'ID':<20} | {'USERNAME'}")
+    print("-" * 95)
     async for dialog in client.iter_dialogs():
-        if isinstance(dialog.entity, Channel) and dialog.entity.broadcast:
-            username = f"@{dialog.entity.username}" if dialog.entity.username else "N/A"
+        if dialog.is_channel or dialog.is_group:
+            # Determine type label
+            if getattr(dialog.entity, 'broadcast', False):
+                t_label = "Channel"
+            elif getattr(dialog.entity, 'megagroup', False):
+                t_label = "Supergroup"
+            else:
+                t_label = "Group"
+                
+            username = f"@{dialog.entity.username}" if getattr(dialog.entity, 'username', None) else "N/A"
             channel_id = dialog.entity.id
             mt_id = channel_id if str(channel_id).startswith("-100") else int(f"-100{channel_id}")
-            print(f"{dialog.name[:30]:<30} | {mt_id:<20} | {username}")
+            print(f"{dialog.name[:30]:<30} | {t_label:<12} | {mt_id:<20} | {username}")
             found = True
-    print("="*80 + "\n")
+    print("="*95 + "\n")
     if not found:
-        print("No broadcast channels found.")
+        print("No channels or groups found.")
 
 async def fetch_history(client: TelegramClient, entity, title: str, 
                         limit: int, 
