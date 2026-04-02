@@ -54,7 +54,7 @@ def _media_type(msg: Message) -> str:
         return type(msg.media).__name__
     return "none"
 
-def serialize_message(msg: Message, channel_title: str, tz: ZoneInfo) -> dict:
+def serialize_message(msg: Message, channel_title: str, tz: ZoneInfo, custom_text: Optional[str] = None) -> dict:
     """Convert a Telethon Message object to a JSON-serialisable dict."""
     local_date = msg.date.astimezone(tz) if msg.date else None
     return {
@@ -62,7 +62,7 @@ def serialize_message(msg: Message, channel_title: str, tz: ZoneInfo) -> dict:
         "message_id": msg.id,
         "date": local_date.isoformat() if local_date else None,
         "sender_id": msg.sender_id,
-        "text": msg.text or "",
+        "text": custom_text if custom_text is not None else (msg.text or ""),
         "media_type": _media_type(msg),
         "views": getattr(msg, 'views', 0),
         "forwards": getattr(msg, 'forwards', 0),
@@ -70,7 +70,7 @@ def serialize_message(msg: Message, channel_title: str, tz: ZoneInfo) -> dict:
         "pinned": msg.pinned,
     }
 
-async def send_with_label(client: TelegramClient, target_id: int, msg: Message, source_title: str, tz: ZoneInfo):
+async def send_with_label(client: TelegramClient, target_id: int, msg: Message, source_title: str, tz: ZoneInfo, custom_text: Optional[str] = None):
     """Sends message copy with a beautified header and original post time."""
     # Convert original post time to the configured timezone
     local_post_time = msg.date.astimezone(tz).strftime("%d-%m-%Y %I:%M %p")
@@ -84,7 +84,7 @@ async def send_with_label(client: TelegramClient, target_id: int, msg: Message, 
         "━━━━━━━━━━━━━━━━━━━━\n\n"
     )
     
-    content = (msg.text or "").strip()
+    content = custom_text if custom_text is not None else (msg.text or "").strip()
     
     try:
         # If media exists (excluding webpages), send with caption
@@ -114,6 +114,45 @@ def save_messages(messages: List[dict], filepath: str) -> None:
             json.dump(existing, f, ensure_ascii=False, indent=2)
         log.info(f"Saved {len(new_msgs)} new messages to {filepath}")
 
+def load_mirrored_messages(filepath: str) -> dict:
+    existing = {}
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            try:
+                for m in json.load(f):
+                    existing[(m["channel"], m["message_id"])] = m
+            except json.JSONDecodeError:
+                pass
+    return existing
+
+async def check_match_and_format(client: TelegramClient, msg: Message, entity, title: str, tz: ZoneInfo, regex_pattern: Optional[str], mirrored_messages: dict) -> Tuple[bool, Optional[str]]:
+    is_match = False
+    custom_text = None
+
+    if regex_pattern and (msg.text and re.search(regex_pattern, msg.text)):
+        is_match = True
+    elif msg.reply_to_msg_id:
+        old_msg_info = mirrored_messages.get((title, msg.reply_to_msg_id))
+        
+        if not old_msg_info and regex_pattern:
+            try:
+                parent_msg = await client.get_messages(entity, ids=msg.reply_to_msg_id)
+                if isinstance(parent_msg, Message) and parent_msg.text and re.search(regex_pattern, parent_msg.text):
+                    old_msg_info = serialize_message(parent_msg, title, tz)
+            except Exception as e:
+                log.debug(f"Could not fetch parent msg {msg.reply_to_msg_id}: {e}")
+        
+        if old_msg_info:
+            is_match = True
+            old_text = old_msg_info.get("text", "").strip()
+            if old_text:
+                quoted_old = "\n".join(f"> {line}" for line in old_text.splitlines() if line.strip())
+                custom_text = f"**[Reply to Filtered Message]**\n{quoted_old}\n\n**Reply:**\n{msg.text or ''}"
+            else:
+                custom_text = f"**[Reply to Filtered Media]**\n\n**Reply:**\n{msg.text or ''}"
+                
+    return is_match, custom_text
+
 # ---------------------------------------------------------------------------
 # Core Telegram Logic
 # ---------------------------------------------------------------------------
@@ -142,7 +181,8 @@ async def fetch_history(client: TelegramClient, entity, title: str,
                         until_date: Optional[datetime],
                         tz: ZoneInfo,
                         regex_pattern: Optional[str] = None,
-                        forward_to: Optional[int] = None) -> List[dict]:
+                        forward_to: Optional[int] = None,
+                        mirrored_messages: Optional[dict] = None) -> List[dict]:
     """Scans history with optional time-range, limit, and localized dates."""
     messages: List[dict] = []
     
@@ -166,14 +206,23 @@ async def fetch_history(client: TelegramClient, entity, title: str,
             if until_date and msg.date > until_date: continue
             if since_date and msg.date < since_date: break
             
-            if regex_pattern and not (msg.text and re.search(regex_pattern, msg.text)):
+            if mirrored_messages is None:
+                mirrored_messages = {}
+
+            is_match, custom_text = await check_match_and_format(
+                client, msg, entity, title, tz, regex_pattern, mirrored_messages
+            )
+            
+            if not is_match:
                 continue
 
-            messages.append(serialize_message(msg, title, tz))
+            serialized = serialize_message(msg, title, tz, custom_text=custom_text)
+            messages.append(serialized)
+            mirrored_messages[(title, msg.id)] = serialized
             
             if forward_to:
                 log.info(f"  [SOURCE: {title}] Match! Mirroring msg {msg.id}")
-                await send_with_label(client, forward_to, msg, title, tz)
+                await send_with_label(client, forward_to, msg, title, tz, custom_text=custom_text)
 
             if limit > 0 and len(messages) >= limit:
                 break
@@ -329,11 +378,16 @@ async def run_cli():
         # Track message counts for daily limit enforcement
         daily_counts = {}  # chat_id -> count
         last_reset_date = datetime.now(user_tz).date()
+        
+        mirrored_messages = load_mirrored_messages(args.output)
 
         if fetch_limit > 0 or since_date:
             all_history = []
             for entity, title in channels:
-                msgs = await fetch_history(client, entity, title, fetch_limit, since_date, until_date, user_tz, args.regex, forward_target)
+                msgs = await fetch_history(
+                    client, entity, title, fetch_limit, since_date, until_date, user_tz, 
+                    args.regex, forward_target, mirrored_messages
+                )
                 all_history.extend(msgs)
                 # Initialize daily counts from initial fetch
                 daily_counts[entity.id] = len(msgs)
@@ -362,18 +416,28 @@ async def run_cli():
                     return
 
                 msg = event.message
-                if args.regex and not (msg.text and re.search(args.regex, msg.text)): return
-                
                 title = title_map.get(event.chat_id, str(event.chat_id))
+                entity = await client.get_entity(event.chat_id)
+
+                is_match, custom_text = await check_match_and_format(
+                    client, msg, entity, title, user_tz, args.regex, mirrored_messages
+                )
+                
+                if not is_match:
+                    return
+                
                 log.info(f"[{datetime.now(user_tz).strftime('%T')}] Mirror Match: {title}")
                 
                 # Increment daily count
                 daily_counts[event.chat_id] = daily_counts.get(event.chat_id, 0) + 1
 
                 # Persistence & Mirroring
-                save_messages([serialize_message(msg, title, user_tz)], args.output)
+                serialized = serialize_message(msg, title, user_tz, custom_text=custom_text)
+                mirrored_messages[(title, msg.id)] = serialized
+                
+                save_messages([serialized], args.output)
                 if forward_target:
-                    await send_with_label(client, forward_target, msg, title, user_tz)
+                    await send_with_label(client, forward_target, msg, title, user_tz, custom_text=custom_text)
 
             await client.run_until_disconnected()
         else:
